@@ -1,0 +1,508 @@
+import os
+import sqlite3
+import logging
+from contextlib import contextmanager
+from datetime import datetime, date
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart, Command
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import MemoryStorage
+from dotenv import load_dotenv
+
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+TIMEZONE = os.getenv("TIMEZONE", "Europe/Moscow")
+DB_PATH = os.getenv("DB_PATH", "evkalipt.sqlite3")
+
+if not TOKEN:
+    raise RuntimeError("Укажите BOT_TOKEN в файле .env")
+if not ADMIN_IDS:
+    raise RuntimeError("Укажите хотя бы один Telegram ID в ADMIN_IDS в файле .env")
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("evkalipt")
+
+def now_local():
+    return datetime.now(ZoneInfo(TIMEZONE))
+
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+def init_db():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS employees(
+            user_id INTEGER PRIMARY KEY,
+            full_name TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            added_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS products(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
+            buy_price REAL NOT NULL DEFAULT 0,
+            sell_price REAL NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sales(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL REFERENCES products(id),
+            employee_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            buy_price REAL NOT NULL,
+            sell_price REAL NOT NULL,
+            revenue REAL NOT NULL,
+            cost REAL NOT NULL,
+            profit REAL NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS writeoffs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL REFERENCES products(id),
+            employee_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS stock_moves(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL REFERENCES products(id),
+            employee_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            note TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """)
+        for uid in ADMIN_IDS:
+            c.execute(
+                "INSERT INTO employees(user_id, full_name, active, added_at) VALUES(?,?,1,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET active=1",
+                (uid, "Администратор", now_local().isoformat(timespec="seconds"))
+            )
+
+class Form(StatesGroup):
+    product_name = State()
+    product_stock = State()
+    product_buy = State()
+    product_sell = State()
+    restock_product = State()
+    restock_qty = State()
+    writeoff_product = State()
+    writeoff_qty = State()
+    writeoff_reason = State()
+    sale_product = State()
+    sale_qty = State()
+    employee_id = State()
+    employee_name = State()
+
+def kb(user_id: int):
+    rows = [
+        [KeyboardButton(text="📦 Остатки"), KeyboardButton(text="➕ Добавить цветок")],
+        [KeyboardButton(text="📥 Приход"), KeyboardButton(text="🗑 Списание")],
+        [KeyboardButton(text="💰 Продажа"), KeyboardButton(text="📊 Отчёт за день")],
+    ]
+    if user_id in ADMIN_IDS:
+        rows += [
+            [KeyboardButton(text="👥 Сотрудники"), KeyboardButton(text="📚 История")],
+            [KeyboardButton(text="⚙️ Админ-панель")]
+        ]
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+def employee(user_id):
+    with db() as c:
+        return c.execute("SELECT * FROM employees WHERE user_id=? AND active=1", (user_id,)).fetchone()
+
+def products():
+    with db() as c:
+        return c.execute("SELECT * FROM products ORDER BY name").fetchall()
+
+def product_by_name(name):
+    with db() as c:
+        return c.execute("SELECT * FROM products WHERE name=? COLLATE NOCASE", (name.strip(),)).fetchone()
+
+def product_list_text():
+    items = products()
+    if not items:
+        return "Склад пока пуст. Добавьте первый цветок через «➕ Добавить цветок»."
+    lines = ["📦 <b>Остатки EVKALIPT</b>"]
+    for p in items:
+        lines.append(f"• {esc(p['name'])}: <b>{p['stock']} шт.</b>  | закупка {money(p['buy_price'])} ₽ | продажа {money(p['sell_price'])} ₽")
+    return "\n".join(lines)
+
+def money(v):
+    return f"{v:,.2f}".replace(",", " ").rstrip("0").rstrip(".")
+
+def esc(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def product_choices():
+    return "\n".join(f"• {p['name']}" for p in products()) or "Склад пуст."
+
+def parse_positive_int(value):
+    n = int(value.strip())
+    if n <= 0:
+        raise ValueError
+    return n
+
+async def require_access(message: Message):
+    if not employee(message.from_user.id):
+        await message.answer("⛔ У вас нет доступа. Попросите администратора EVKALIPT добавить вас в сотрудники.")
+        return False
+    return True
+
+async def start(message: Message):
+    if not employee(message.from_user.id):
+        await message.answer(
+            f"Привет! Это бот учёта цветочного магазина <b>EVKALIPT</b> 🌿\n"
+            f"Ваш Telegram ID: <code>{message.from_user.id}</code>\n"
+            "Попросите администратора добавить этот ID в список сотрудников, затем отправьте /start ещё раз.",
+            parse_mode="HTML"
+        )
+        return
+    await message.answer("🌿 <b>EVKALIPT — учёт магазина</b>\nВыберите действие в меню.", reply_markup=kb(message.from_user.id), parse_mode="HTML")
+
+async def cmd_id(message: Message):
+    await message.answer(f"Ваш Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML")
+
+async def inventory(message: Message):
+    if await require_access(message):
+        await message.answer(product_list_text(), parse_mode="HTML")
+
+async def add_product_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    await state.set_state(Form.product_name)
+    await message.answer("Введите название цветка, например: <b>Роза алая</b>", parse_mode="HTML")
+
+async def add_product_name(message: Message, state: FSMContext):
+    name = message.text.strip()
+    if len(name) < 2 or len(name) > 80:
+        await message.answer("Название должно быть от 2 до 80 символов. Попробуйте ещё раз.")
+        return
+    if product_by_name(name):
+        await message.answer("Такой товар уже есть. Используйте «📥 Приход», чтобы увеличить остаток.")
+        await state.clear()
+        return
+    await state.update_data(name=name)
+    await state.set_state(Form.product_stock)
+    await message.answer("Сколько штук сейчас добавить на склад? Введите целое число.")
+
+async def add_product_stock(message: Message, state: FSMContext):
+    try: qty = parse_positive_int(message.text)
+    except Exception:
+        await message.answer("Введите целое число больше нуля.")
+        return
+    await state.update_data(stock=qty)
+    await state.set_state(Form.product_buy)
+    await message.answer("Укажите закупочную цену за 1 штуку в рублях (можно 0).")
+
+async def add_product_buy(message: Message, state: FSMContext):
+    try:
+        price = float(message.text.replace(",", ".").strip())
+        if price < 0: raise ValueError
+    except Exception:
+        await message.answer("Введите корректную цену, например 120 или 120.50.")
+        return
+    await state.update_data(buy=price)
+    await state.set_state(Form.product_sell)
+    await message.answer("Укажите продажную цену за 1 штуку в рублях.")
+
+async def add_product_sell(message: Message, state: FSMContext):
+    try:
+        price = float(message.text.replace(",", ".").strip())
+        if price < 0: raise ValueError
+    except Exception:
+        await message.answer("Введите корректную цену, например 220.")
+        return
+    data = await state.get_data()
+    with db() as c:
+        c.execute("INSERT INTO products(name,stock,buy_price,sell_price,created_at) VALUES(?,?,?,?,?)",
+                  (data["name"], data["stock"], data["buy"], price, now_local().isoformat(timespec="seconds")))
+    await state.clear()
+    await message.answer(f"✅ Добавлено: <b>{esc(data['name'])}</b>\nОстаток: {data['stock']} шт.\nЗакупка: {money(data['buy'])} ₽\nПродажа: {money(price)} ₽",
+                         parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
+async def restock_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    if not products():
+        await message.answer("Сначала добавьте цветок на склад.")
+        return
+    await state.set_state(Form.restock_product)
+    await message.answer("Введите точное название товара для прихода:\n" + product_choices())
+
+async def restock_product(message: Message, state: FSMContext):
+    p = product_by_name(message.text)
+    if not p:
+        await message.answer("Не нашёл такой товар. Введите название точно, как в списке.")
+        return
+    await state.update_data(product_id=p["id"], product_name=p["name"])
+    await state.set_state(Form.restock_qty)
+    await message.answer(f"Сколько штук поступило для «{esc(p['name'])}»?")
+
+async def restock_qty(message: Message, state: FSMContext):
+    try: qty = parse_positive_int(message.text)
+    except Exception:
+        await message.answer("Введите целое число больше нуля.")
+        return
+    d = await state.get_data()
+    with db() as c:
+        c.execute("UPDATE products SET stock=stock+? WHERE id=?", (qty, d["product_id"]))
+        c.execute("INSERT INTO stock_moves(product_id,employee_id,quantity,note,created_at) VALUES(?,?,?,?,?)",
+                  (d["product_id"], message.from_user.id, qty, "Приход", now_local().isoformat(timespec="seconds")))
+    await state.clear()
+    await message.answer(f"📥 Приход записан: {esc(d['product_name'])} +{qty} шт.\nНовый остаток: {product_stock(d['product_id'])} шт.",
+                         parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
+def product_stock(pid):
+    with db() as c:
+        row = c.execute("SELECT stock FROM products WHERE id=?", (pid,)).fetchone()
+        return row["stock"] if row else 0
+
+async def writeoff_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    if not products():
+        await message.answer("Склад пуст.")
+        return
+    await state.set_state(Form.writeoff_product)
+    await message.answer("Какой цветок списываем? Введите точное название:\n" + product_choices())
+
+async def writeoff_product(message: Message, state: FSMContext):
+    p = product_by_name(message.text)
+    if not p:
+        await message.answer("Товар не найден. Проверьте название.")
+        return
+    await state.update_data(product_id=p["id"], product_name=p["name"], stock=p["stock"])
+    await state.set_state(Form.writeoff_qty)
+    await message.answer(f"На складе «{esc(p['name'])}»: {p['stock']} шт.\nСколько списать?")
+
+async def writeoff_qty(message: Message, state: FSMContext):
+    try: qty = parse_positive_int(message.text)
+    except Exception:
+        await message.answer("Введите целое число больше нуля.")
+        return
+    d = await state.get_data()
+    if qty > d["stock"]:
+        await message.answer(f"Нельзя списать {qty} шт.: на складе только {d['stock']} шт.")
+        return
+    await state.update_data(quantity=qty)
+    await state.set_state(Form.writeoff_reason)
+    await message.answer("Укажите причину списания (например: увяли, сломаны, испорчены).")
+
+async def writeoff_reason(message: Message, state: FSMContext):
+    reason = message.text.strip()
+    if len(reason) < 2:
+        await message.answer("Укажите причину подробнее.")
+        return
+    d = await state.get_data()
+    with db() as c:
+        cur = c.execute("UPDATE products SET stock=stock-? WHERE id=? AND stock>=?", (d["quantity"], d["product_id"], d["quantity"]))
+        if cur.rowcount != 1:
+            await message.answer("Не удалось списать: остаток уже изменился. Проверьте склад и повторите.")
+            await state.clear()
+            return
+        c.execute("INSERT INTO writeoffs(product_id,employee_id,quantity,reason,created_at) VALUES(?,?,?,?,?)",
+                  (d["product_id"], message.from_user.id, d["quantity"], reason, now_local().isoformat(timespec="seconds")))
+    await state.clear()
+    await message.answer(f"🗑 Списание записано\n{esc(d['product_name'])}: −{d['quantity']} шт.\nПричина: {esc(reason)}\nОстаток: {product_stock(d['product_id'])} шт.",
+                         parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
+async def sale_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    if not products():
+        await message.answer("Склад пуст.")
+        return
+    await state.set_state(Form.sale_product)
+    await message.answer("Что продано? Введите точное название:\n" + product_choices())
+
+async def sale_product(message: Message, state: FSMContext):
+    p = product_by_name(message.text)
+    if not p:
+        await message.answer("Товар не найден. Проверьте название.")
+        return
+    await state.update_data(product_id=p["id"], product_name=p["name"], stock=p["stock"])
+    await state.set_state(Form.sale_qty)
+    await message.answer(f"«{esc(p['name'])}» — остаток {p['stock']} шт.\nСколько продано?")
+
+async def sale_qty(message: Message, state: FSMContext):
+    try: qty = parse_positive_int(message.text)
+    except Exception:
+        await message.answer("Введите целое число больше нуля.")
+        return
+    d = await state.get_data()
+    if qty > d["stock"]:
+        await message.answer(f"Недостаточно товара: на складе {d['stock']} шт.")
+        return
+    with db() as c:
+        p = c.execute("SELECT * FROM products WHERE id=?", (d["product_id"],)).fetchone()
+        revenue = qty * p["sell_price"]
+        cost = qty * p["buy_price"]
+        profit = revenue - cost
+        cur = c.execute("UPDATE products SET stock=stock-? WHERE id=? AND stock>=?", (qty, d["product_id"], qty))
+        if cur.rowcount != 1:
+            await message.answer("Остаток изменился, продажа не записана. Проверьте склад и повторите.")
+            await state.clear()
+            return
+        c.execute("""INSERT INTO sales(product_id,employee_id,quantity,buy_price,sell_price,revenue,cost,profit,created_at)
+                     VALUES(?,?,?,?,?,?,?,?,?)""",
+                  (d["product_id"], message.from_user.id, qty, p["buy_price"], p["sell_price"], revenue, cost, profit,
+                   now_local().isoformat(timespec="seconds")))
+        new_stock = c.execute("SELECT stock FROM products WHERE id=?", (d["product_id"],)).fetchone()["stock"]
+    await state.clear()
+    await message.answer(
+        f"💰 <b>Продажа записана</b>\n{esc(d['product_name'])}: {qty} шт.\n"
+        f"Выручка: <b>{money(revenue)} ₽</b>\nСебестоимость: {money(cost)} ₽\n"
+        f"Валовая прибыль: <b>{money(profit)} ₽</b>\nОстаток: {new_stock} шт.",
+        parse_mode="HTML", reply_markup=kb(message.from_user.id)
+    )
+
+async def daily_report(message: Message):
+    if not await require_access(message): return
+    day = now_local().date().isoformat()
+    with db() as c:
+        s = c.execute("SELECT COALESCE(SUM(quantity),0) q, COALESCE(SUM(revenue),0) rev, COALESCE(SUM(cost),0) cost, COALESCE(SUM(profit),0) profit, COUNT(*) n FROM sales WHERE substr(created_at,1,10)=?", (day,)).fetchone()
+        w = c.execute("SELECT COALESCE(SUM(quantity),0) q, COUNT(*) n FROM writeoffs WHERE substr(created_at,1,10)=?", (day,)).fetchone()
+        moves = c.execute("SELECT COALESCE(SUM(quantity),0) q FROM stock_moves WHERE substr(created_at,1,10)=?", (day,)).fetchone()
+    await message.answer(
+        f"📊 <b>Отчёт за {day}</b>\n\n"
+        f"Продаж: {s['n']} операций / {s['q']} шт.\n"
+        f"Выручка: <b>{money(s['rev'])} ₽</b>\nСебестоимость: {money(s['cost'])} ₽\n"
+        f"Валовая прибыль: <b>{money(s['profit'])} ₽</b>\n\n"
+        f"Списаний: {w['n']} операций / {w['q']} шт.\nПриход: {moves['q']} шт.",
+        parse_mode="HTML"
+    )
+
+async def admin_panel(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("Эта функция доступна только администратору.")
+        return
+    await message.answer("⚙️ <b>Админ-панель EVKALIPT</b>\n\nДобавляйте сотрудников через «👥 Сотрудники».\nПросматривайте операции через «📚 История».\nПолный контроль остатков — «📦 Остатки».", parse_mode="HTML")
+
+async def employees_menu(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("Только для администратора.")
+        return
+    await state.clear()
+    with db() as c:
+        rows = c.execute("SELECT user_id,full_name,active FROM employees ORDER BY added_at").fetchall()
+    lines = ["👥 <b>Сотрудники</b>"]
+    for r in rows:
+        lines.append(f"• {esc(r['full_name'])} — <code>{r['user_id']}</code> {'активен' if r['active'] else 'отключён'}")
+    lines.append("\nЧтобы добавить сотрудника, отправьте его Telegram ID.")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+    await state.set_state(Form.employee_id)
+
+async def employee_id(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    try: uid = int(message.text.strip())
+    except Exception:
+        await message.answer("Нужен числовой Telegram ID. Чтобы отменить, отправьте /cancel.")
+        return
+    if uid <= 0:
+        await message.answer("ID должен быть положительным числом.")
+        return
+    await state.update_data(user_id=uid)
+    await state.set_state(Form.employee_name)
+    await message.answer("Введите имя сотрудника для журнала.")
+
+async def employee_name(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    name = message.text.strip()
+    if len(name) < 2 or len(name) > 80:
+        await message.answer("Введите имя от 2 до 80 символов.")
+        return
+    d = await state.get_data()
+    with db() as c:
+        c.execute("INSERT INTO employees(user_id,full_name,active,added_at) VALUES(?,?,1,?) "
+                  "ON CONFLICT(user_id) DO UPDATE SET full_name=excluded.full_name, active=1",
+                  (d["user_id"], name, now_local().isoformat(timespec="seconds")))
+    await state.clear()
+    await message.answer(f"✅ Сотрудник {esc(name)} добавлен.\nПусть он откроет бота и отправит /start.", parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
+async def history(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("Только для администратора.")
+        return
+    with db() as c:
+        sales = c.execute("""SELECT s.*,p.name,e.full_name FROM sales s JOIN products p ON p.id=s.product_id
+                            LEFT JOIN employees e ON e.user_id=s.employee_id ORDER BY s.id DESC LIMIT 10""").fetchall()
+        writes = c.execute("""SELECT w.*,p.name,e.full_name FROM writeoffs w JOIN products p ON p.id=w.product_id
+                             LEFT JOIN employees e ON e.user_id=w.employee_id ORDER BY w.id DESC LIMIT 10""").fetchall()
+    lines = ["📚 <b>Последние операции</b>", "\n<b>Продажи:</b>"]
+    if sales:
+        for x in sales:
+            lines.append(f"• {x['created_at'][5:16]} — {esc(x['name'])}, {x['quantity']} шт., {money(x['revenue'])} ₽ — {esc(x['full_name'] or str(x['employee_id']))}")
+    else: lines.append("Пока нет продаж.")
+    lines.append("\n<b>Списания:</b>")
+    if writes:
+        for x in writes:
+            lines.append(f"• {x['created_at'][5:16]} — {esc(x['name'])}, {x['quantity']} шт. — {esc(x['reason'])} ({esc(x['full_name'] or str(x['employee_id']))})")
+    else: lines.append("Пока нет списаний.")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Действие отменено.", reply_markup=kb(message.from_user.id))
+
+async def main():
+    init_db()
+    bot = Bot(TOKEN)
+    dp = Dispatcher(storage=MemoryStorage())
+
+    dp.message.register(start, CommandStart())
+    dp.message.register(cmd_id, Command("id"))
+    dp.message.register(cancel, Command("cancel"))
+
+    dp.message.register(inventory, F.text == "📦 Остатки")
+    dp.message.register(add_product_start, F.text == "➕ Добавить цветок")
+    dp.message.register(restock_start, F.text == "📥 Приход")
+    dp.message.register(writeoff_start, F.text == "🗑 Списание")
+    dp.message.register(sale_start, F.text == "💰 Продажа")
+    dp.message.register(daily_report, F.text == "📊 Отчёт за день")
+    dp.message.register(employees_menu, F.text == "👥 Сотрудники")
+    dp.message.register(history, F.text == "📚 История")
+    dp.message.register(admin_panel, F.text == "⚙️ Админ-панель")
+
+    dp.message.register(add_product_name, Form.product_name)
+    dp.message.register(add_product_stock, Form.product_stock)
+    dp.message.register(add_product_buy, Form.product_buy)
+    dp.message.register(add_product_sell, Form.product_sell)
+    dp.message.register(restock_product, Form.restock_product)
+    dp.message.register(restock_qty, Form.restock_qty)
+    dp.message.register(writeoff_product, Form.writeoff_product)
+    dp.message.register(writeoff_qty, Form.writeoff_qty)
+    dp.message.register(writeoff_reason, Form.writeoff_reason)
+    dp.message.register(sale_product, Form.sale_product)
+    dp.message.register(sale_qty, Form.sale_qty)
+    dp.message.register(employee_id, Form.employee_id)
+    dp.message.register(employee_name, Form.employee_name)
+
+    log.info("EVKALIPT bot started")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(main())
