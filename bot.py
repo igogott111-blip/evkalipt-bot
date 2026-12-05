@@ -178,7 +178,7 @@ def kb(user_id: int):
         [KeyboardButton(text="📦 Остатки"), KeyboardButton(text="➕ Добавить цветок")],
         [KeyboardButton(text="📥 Приход"), KeyboardButton(text="🗑 Списание")],
         [KeyboardButton(text="💰 Продажа"), KeyboardButton(text="📊 Отчёт за день")],
-        [KeyboardButton(text="💐 Букеты")],
+        [KeyboardButton(text="💐 Букеты"), KeyboardButton(text="🧺 Собрать букет")],
     ]
     if user_id in ADMIN_IDS:
         rows += [
@@ -719,7 +719,13 @@ async def daily_report(message: Message):
         f"Продаж: {s['n']} операций / {s['q']} шт.\n"
         f"Выручка: <b>{money(s['rev'])} ₽</b>\nСебестоимость: {money(s['cost'])} ₽\n"
         f"Валовая прибыль: <b>{money(s['profit'])} ₽</b>\n\n"
-        f"Списаний: {w['n']} операций / {w['q']} шт.\nПриход: {moves['q']} шт.",
+        f"💐 Продажи букетов: {bs['n']} операций / {bs['q']} шт.\n"
+        f"Выручка букетов: <b>{money(bs['rev'])} ₽</b>\n"
+        f"Себестоимость букетов: {money(bs['cost'])} ₽\n"
+        f"Прибыль от букетов: <b>{money(bs['profit'])} ₽</b>\n"
+        f"Списания букетов: {bw['n']} операций / {bw['q']} шт. "
+        f"(потери {money(bw['cost'])} ₽)\n\n"
+        f"Списаний цветов: {w['n']} операций / {w['q']} шт.\nПриход: {moves['q']} шт.",
         parse_mode="HTML"
     )
 
@@ -898,6 +904,7 @@ async def main():
     dp.message.register(employee_rename_save, Form.employee_rename)
     dp.message.register(bouquet_create_name, Form.bouquet_name)
     dp.message.register(bouquet_create_price, Form.bouquet_price)
+    dp.message.register(bouquet_create_done, Command("done"))
     dp.message.register(bouquet_add_component, Form.bouquet_component)
     dp.message.register(bouquet_assembly_name, Form.bouquet_assembly)
     dp.message.register(bouquet_assembly_quantity, Form.bouquet_assembly_qty)
@@ -906,7 +913,6 @@ async def main():
     dp.message.register(bouquet_writeoff_name, Form.bouquet_writeoff)
     dp.message.register(bouquet_writeoff_quantity, Form.bouquet_writeoff_qty)
     dp.message.register(bouquet_writeoff_reason, Form.bouquet_writeoff_reason)
-    dp.message.register(bouquet_create_done, Command("done"))
     dp.callback_query.register(employee_rename_callback, F.data.startswith("emp_rename:"))
     dp.callback_query.register(employee_delete_callback, F.data.startswith("emp_delete:"))
 
