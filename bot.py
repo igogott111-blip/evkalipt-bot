@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -111,6 +111,7 @@ class Form(StatesGroup):
     sale_qty = State()
     employee_id = State()
     employee_name = State()
+    employee_rename = State()
 
 def kb(user_id: int):
     rows = [
@@ -405,11 +406,68 @@ async def employees_menu(message: Message, state: FSMContext):
     with db() as c:
         rows = c.execute("SELECT user_id,full_name,active FROM employees ORDER BY added_at").fetchall()
     lines = ["👥 <b>Сотрудники</b>"]
+    buttons = []
     for r in rows:
-        lines.append(f"• {esc(r['full_name'])} — <code>{r['user_id']}</code> {'активен' if r['active'] else 'отключён'}")
+        status = "активен" if r['active'] else "отключён"
+        lines.append(f"• {esc(r['full_name'])} — <code>{r['user_id']}</code> ({status})")
+        if r['user_id'] not in ADMIN_IDS and r['active']:
+            buttons.append([
+                InlineKeyboardButton(text=f"✏️ {r['full_name']}", callback_data=f"emp_rename:{r['user_id']}"),
+                InlineKeyboardButton(text=f"🗑 Удалить", callback_data=f"emp_delete:{r['user_id']}")
+            ])
     lines.append("\nЧтобы добавить сотрудника, отправьте его Telegram ID.")
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    markup = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=markup)
     await state.set_state(Form.employee_id)
+
+async def employee_rename_callback(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Только для администратора", show_alert=True)
+        return
+    uid = int(callback.data.split(":", 1)[1])
+    with db() as c:
+        row = c.execute("SELECT full_name, active FROM employees WHERE user_id=?", (uid,)).fetchone()
+    if not row or not row["active"] or uid in ADMIN_IDS:
+        await callback.answer("Сотрудник не найден или недоступен", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(rename_user_id=uid)
+    await state.set_state(Form.employee_rename)
+    await callback.message.answer(f"Введите новое имя для сотрудника <b>{esc(row['full_name'])}</b>:", parse_mode="HTML")
+    await callback.answer()
+
+async def employee_rename_save(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    name = message.text.strip()
+    if len(name) < 2 or len(name) > 80:
+        await message.answer("Имя должно быть от 2 до 80 символов. Попробуйте ещё раз или отправьте /cancel.")
+        return
+    data = await state.get_data()
+    uid = data.get("rename_user_id")
+    with db() as c:
+        c.execute("UPDATE employees SET full_name=? WHERE user_id=? AND active=1", (name, uid))
+    await state.clear()
+    await message.answer(f"✅ Имя сотрудника изменено на <b>{esc(name)}</b>.", parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
+async def employee_delete_callback(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Только для администратора", show_alert=True)
+        return
+    uid = int(callback.data.split(":", 1)[1])
+    if uid in ADMIN_IDS:
+        await callback.answer("Нельзя удалить доступ администратора", show_alert=True)
+        return
+    with db() as c:
+        row = c.execute("SELECT full_name FROM employees WHERE user_id=? AND active=1", (uid,)).fetchone()
+        if row:
+            c.execute("UPDATE employees SET active=0 WHERE user_id=?", (uid,))
+    if not row:
+        await callback.answer("Сотрудник уже отключён или не найден", show_alert=True)
+        return
+    await callback.message.answer(f"🗑 Сотрудник <b>{esc(row['full_name'])}</b> отключён. История его операций сохранена.", parse_mode="HTML")
+    await callback.answer("Доступ отключён")
 
 async def employee_id(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
@@ -499,6 +557,9 @@ async def main():
     dp.message.register(sale_qty, Form.sale_qty)
     dp.message.register(employee_id, Form.employee_id)
     dp.message.register(employee_name, Form.employee_name)
+    dp.message.register(employee_rename_save, Form.employee_rename)
+    dp.callback_query.register(employee_rename_callback, F.data.startswith("emp_rename:"))
+    dp.callback_query.register(employee_delete_callback, F.data.startswith("emp_delete:"))
 
     log.info("EVKALIPT bot started")
     await dp.start_polling(bot)
