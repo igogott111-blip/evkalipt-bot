@@ -89,7 +89,57 @@ def init_db():
             note TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS bouquets(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            sell_price REAL NOT NULL DEFAULT 0,
+            stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
+            stock_cost REAL NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bouquet_components(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bouquet_id INTEGER NOT NULL REFERENCES bouquets(id) ON DELETE CASCADE,
+            product_id INTEGER NOT NULL REFERENCES products(id),
+            quantity INTEGER NOT NULL CHECK(quantity > 0),
+            UNIQUE(bouquet_id, product_id)
+        );
+        CREATE TABLE IF NOT EXISTS bouquet_assemblies(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bouquet_id INTEGER NOT NULL REFERENCES bouquets(id),
+            employee_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_cost REAL NOT NULL,
+            total_cost REAL NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bouquet_sales(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bouquet_id INTEGER NOT NULL REFERENCES bouquets(id),
+            employee_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            sell_price REAL NOT NULL,
+            unit_cost REAL NOT NULL,
+            revenue REAL NOT NULL,
+            cost REAL NOT NULL,
+            profit REAL NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bouquet_writeoffs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bouquet_id INTEGER NOT NULL REFERENCES bouquets(id),
+            employee_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_cost REAL NOT NULL,
+            total_cost REAL NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """)
+        bouquet_cols = {r["name"] for r in c.execute("PRAGMA table_info(bouquets)").fetchall()}
+        if "stock_cost" not in bouquet_cols:
+            c.execute("ALTER TABLE bouquets ADD COLUMN stock_cost REAL NOT NULL DEFAULT 0")
         for uid in ADMIN_IDS:
             c.execute(
                 "INSERT INTO employees(user_id, full_name, active, added_at) VALUES(?,?,1,?) "
@@ -112,12 +162,23 @@ class Form(StatesGroup):
     employee_id = State()
     employee_name = State()
     employee_rename = State()
+    bouquet_name = State()
+    bouquet_price = State()
+    bouquet_component = State()
+    bouquet_assembly = State()
+    bouquet_assembly_qty = State()
+    bouquet_sale = State()
+    bouquet_sale_qty = State()
+    bouquet_writeoff = State()
+    bouquet_writeoff_qty = State()
+    bouquet_writeoff_reason = State()
 
 def kb(user_id: int):
     rows = [
         [KeyboardButton(text="📦 Остатки"), KeyboardButton(text="➕ Добавить цветок")],
         [KeyboardButton(text="📥 Приход"), KeyboardButton(text="🗑 Списание")],
         [KeyboardButton(text="💰 Продажа"), KeyboardButton(text="📊 Отчёт за день")],
+        [KeyboardButton(text="💐 Букеты")],
     ]
     if user_id in ADMIN_IDS:
         rows += [
@@ -184,7 +245,7 @@ async def cmd_id(message: Message):
 
 async def inventory(message: Message):
     if await require_access(message):
-        await message.answer(product_list_text(), parse_mode="HTML")
+        await message.answer(product_list_text() + "\\n\\n" + bouquet_list_text(), parse_mode="HTML")
 
 async def add_product_start(message: Message, state: FSMContext):
     if not await require_access(message): return
@@ -376,6 +437,274 @@ async def sale_qty(message: Message, state: FSMContext):
         parse_mode="HTML", reply_markup=kb(message.from_user.id)
     )
 
+
+def bouquet_rows():
+    with db() as c:
+        return c.execute("SELECT * FROM bouquets WHERE active=1 ORDER BY name").fetchall()
+
+def bouquet_by_name(name):
+    with db() as c:
+        return c.execute("SELECT * FROM bouquets WHERE name=? COLLATE NOCASE AND active=1", (name.strip(),)).fetchone()
+
+def bouquet_components_text(bid):
+    with db() as c:
+        rows = c.execute("""SELECT p.name, bc.quantity, p.buy_price
+                            FROM bouquet_components bc JOIN products p ON p.id=bc.product_id
+                            WHERE bc.bouquet_id=? ORDER BY p.name""", (bid,)).fetchall()
+    return rows
+
+def bouquet_list_text():
+    rows = bouquet_rows()
+    if not rows:
+        return "Букетов пока нет. Нажмите «Создать букет»."
+    lines = ["💐 <b>Готовые букеты</b>"]
+    for b in rows:
+        comps = bouquet_components_text(b["id"])
+        recipe = ", ".join(f"{esc(x['name'])} × {x['quantity']}" for x in comps) or "состав не задан"
+        lines.append(f"\n<b>{esc(b['name'])}</b> — {b['stock']} шт. на витрине | цена {money(b['sell_price'])} ₽\nСостав: {recipe}")
+    return "\n".join(lines)
+
+async def bouquet_list_handler(message: Message):
+    if await require_access(message):
+        await message.answer(bouquet_list_text(), parse_mode="HTML")
+
+async def main_menu(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Главное меню.", reply_markup=kb(message.from_user.id))
+
+async def bouquets_menu(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    rows = [
+        [KeyboardButton(text="➕ Создать букет"), KeyboardButton(text="📋 Список букетов")],
+        [KeyboardButton(text="🧺 Собрать букет"), KeyboardButton(text="💐 Продать букет")],
+        [KeyboardButton(text="🗑 Списать букет"), KeyboardButton(text="⬅️ Главное меню")]
+    ]
+    await message.answer("💐 <b>Букеты</b>\nВыберите действие.", parse_mode="HTML",
+                         reply_markup=ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True))
+
+async def bouquet_create_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    await state.set_state(Form.bouquet_name)
+    await message.answer("Введите название букета:")
+
+async def bouquet_create_name(message: Message, state: FSMContext):
+    name = message.text.strip()
+    if len(name) < 2 or len(name) > 80:
+        await message.answer("Название должно быть от 2 до 80 символов.")
+        return
+    if bouquet_by_name(name):
+        await message.answer("Такой букет уже существует.")
+        await state.clear()
+        return
+    await state.update_data(bouquet_name=name)
+    await state.set_state(Form.bouquet_price)
+    await message.answer("Укажите цену продажи букета в рублях:")
+
+async def bouquet_create_price(message: Message, state: FSMContext):
+    try:
+        price = float(message.text.replace(",", ".").strip())
+        if price < 0: raise ValueError
+    except Exception:
+        await message.answer("Введите корректную цену, например 3500.")
+        return
+    d = await state.get_data()
+    with db() as c:
+        cur = c.execute("INSERT INTO bouquets(name,sell_price,created_at) VALUES(?,?,?)",
+                        (d["bouquet_name"], price, now_local().isoformat(timespec="seconds")))
+        bid = cur.lastrowid
+    await state.update_data(bouquet_id=bid, components_added=0)
+    await state.set_state(Form.bouquet_component)
+    await message.answer(
+        f"Букет «{esc(d['bouquet_name'])}» создан.\n"
+        "Теперь добавьте компоненты по одному в формате:\n<b>Название товара | количество</b>\n"
+        "Например: Роза алая | 7\nКогда закончите, отправьте /done.",
+        parse_mode="HTML")
+
+async def bouquet_add_component(message: Message, state: FSMContext):
+    raw = message.text.strip()
+    if "|" not in raw:
+        await message.answer("Формат: Название товара | количество. Для завершения — /done.")
+        return
+    name, qty_raw = [x.strip() for x in raw.rsplit("|", 1)]
+    try: qty = parse_positive_int(qty_raw)
+    except Exception:
+        await message.answer("Количество должно быть целым числом больше нуля.")
+        return
+    p = product_by_name(name)
+    if not p:
+        await message.answer("Товар не найден. Сначала добавьте его через «➕ Добавить цветок».")
+        return
+    d = await state.get_data()
+    with db() as c:
+        c.execute("""INSERT INTO bouquet_components(bouquet_id,product_id,quantity) VALUES(?,?,?)
+                     ON CONFLICT(bouquet_id,product_id) DO UPDATE SET quantity=excluded.quantity""",
+                  (d["bouquet_id"], p["id"], qty))
+    await state.update_data(components_added=d.get("components_added", 0)+1)
+    await message.answer(f"Добавлено: {esc(p['name'])} × {qty}. Можно добавить следующий компонент или отправить /done.")
+
+async def bouquet_create_done(message: Message, state: FSMContext):
+    d = await state.get_data()
+    with db() as c:
+        count = c.execute("SELECT COUNT(*) n FROM bouquet_components WHERE bouquet_id=?", (d.get("bouquet_id"),)).fetchone()["n"]
+        if not count:
+            c.execute("DELETE FROM bouquets WHERE id=?", (d.get("bouquet_id"),))
+            await state.clear()
+            await message.answer("Букет удалён: нужно добавить хотя бы один компонент.")
+            return
+        b = c.execute("SELECT name FROM bouquets WHERE id=?", (d["bouquet_id"],)).fetchone()
+    await state.clear()
+    await message.answer(f"✅ Рецепт букета «{esc(b['name'])}» сохранён. Теперь его можно собирать.", parse_mode="HTML",
+                         reply_markup=kb(message.from_user.id))
+
+async def bouquet_assembly_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    rows = bouquet_rows()
+    if not rows:
+        await message.answer("Сначала создайте букет.")
+        return
+    await state.set_state(Form.bouquet_assembly)
+    await message.answer("Какой букет собрать? Введите название:\n" + "\n".join(f"• {esc(x['name'])}" for x in rows), parse_mode="HTML")
+
+async def bouquet_assembly_name(message: Message, state: FSMContext):
+    b = bouquet_by_name(message.text)
+    if not b:
+        await message.answer("Букет не найден.")
+        return
+    comps = bouquet_components_text(b["id"])
+    if not comps:
+        await message.answer("У букета нет состава. Создайте рецепт заново.")
+        return
+    await state.update_data(bouquet_id=b["id"], bouquet_name=b["name"])
+    await state.set_state(Form.bouquet_assembly_qty)
+    await message.answer(f"Сколько букетов «{esc(b['name'])}» собрать? Сейчас готово: {b['stock']} шт.", parse_mode="HTML")
+
+async def bouquet_assembly_quantity(message: Message, state: FSMContext):
+    try: qty = parse_positive_int(message.text)
+    except Exception:
+        await message.answer("Введите целое число больше нуля.")
+        return
+    d = await state.get_data()
+    with db() as c:
+        comps = c.execute("SELECT bc.product_id,bc.quantity,p.name,p.stock,p.buy_price FROM bouquet_components bc JOIN products p ON p.id=bc.product_id WHERE bc.bouquet_id=?", (d["bouquet_id"],)).fetchall()
+        shortage = [f"{x['name']}: нужно {x['quantity']*qty}, есть {x['stock']}" for x in comps if x["stock"] < x["quantity"]*qty]
+        if shortage:
+            await message.answer("❌ Недостаточно компонентов:\n" + "\n".join(shortage))
+            return
+        unit_cost = sum(x["quantity"] * x["buy_price"] for x in comps)
+        for x in comps:
+            c.execute("UPDATE products SET stock=stock-? WHERE id=? AND stock>=?", (x["quantity"]*qty, x["product_id"], x["quantity"]*qty))
+        current = c.execute("SELECT stock,stock_cost FROM bouquets WHERE id=?", (d["bouquet_id"],)).fetchone()
+        new_stock = current["stock"] + qty
+        avg_cost = ((current["stock"] * current["stock_cost"]) + (qty * unit_cost)) / new_stock
+        c.execute("UPDATE bouquets SET stock=?,stock_cost=? WHERE id=?", (new_stock, avg_cost, d["bouquet_id"]))
+        c.execute("INSERT INTO bouquet_assemblies(bouquet_id,employee_id,quantity,unit_cost,total_cost,created_at) VALUES(?,?,?,?,?,?)",
+                  (d["bouquet_id"], message.from_user.id, qty, unit_cost, unit_cost*qty, now_local().isoformat(timespec="seconds")))
+    await state.clear()
+    await message.answer(f"✅ Собрано: {esc(d['bouquet_name'])} × {qty}\nКомпоненты списаны со склада.\nСебестоимость 1 букета: {money(unit_cost)} ₽\nНа витрине: {bouquet_by_name(d['bouquet_name'])['stock']} шт.",
+                         parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
+async def bouquet_sale_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    rows = [x for x in bouquet_rows() if x["stock"] > 0]
+    if not rows:
+        await message.answer("Готовых букетов на витрине нет.")
+        return
+    await state.set_state(Form.bouquet_sale)
+    await message.answer("Какой букет продан? Введите название:\n" + "\n".join(f"• {esc(x['name'])} — {x['stock']} шт." for x in rows), parse_mode="HTML")
+
+async def bouquet_sale_name(message: Message, state: FSMContext):
+    b = bouquet_by_name(message.text)
+    if not b:
+        await message.answer("Букет не найден.")
+        return
+    await state.update_data(bouquet_id=b["id"], bouquet_name=b["name"], stock=b["stock"])
+    await state.set_state(Form.bouquet_sale_qty)
+    await message.answer(f"«{esc(b['name'])}» — на витрине {b['stock']} шт. Сколько продано?", parse_mode="HTML")
+
+async def bouquet_sale_quantity(message: Message, state: FSMContext):
+    try: qty = parse_positive_int(message.text)
+    except Exception:
+        await message.answer("Введите целое число больше нуля.")
+        return
+    d = await state.get_data()
+    with db() as c:
+        b = c.execute("SELECT * FROM bouquets WHERE id=?", (d["bouquet_id"],)).fetchone()
+        if qty > b["stock"]:
+            await message.answer(f"Недостаточно готовых букетов: на витрине {b['stock']} шт.")
+            return
+        unit_cost = b["stock_cost"]
+        if unit_cost <= 0:
+            # Нулевой закупочный расход допустим, например для бесплатных компонентов.
+            unit_cost = 0
+        revenue, cost = qty*b["sell_price"], qty*unit_cost
+        cur = c.execute("UPDATE bouquets SET stock=stock-? WHERE id=? AND stock>=?", (qty,b["id"],qty))
+        if cur.rowcount != 1:
+            await message.answer("Остаток изменился. Продажа не проведена.")
+            return
+        c.execute("""INSERT INTO bouquet_sales(bouquet_id,employee_id,quantity,sell_price,unit_cost,revenue,cost,profit,created_at)
+                     VALUES(?,?,?,?,?,?,?,?,?)""",
+                  (b["id"],message.from_user.id,qty,b["sell_price"],unit_cost,revenue,cost,revenue-cost,now_local().isoformat(timespec="seconds")))
+        stock = b["stock"]-qty
+    await state.clear()
+    await message.answer(f"💰 Продажа букета записана\n{esc(d['bouquet_name'])}: {qty} шт.\nВыручка: {money(revenue)} ₽\nСебестоимость: {money(cost)} ₽\nПрибыль: {money(revenue-cost)} ₽\nОстаток: {stock} шт.",
+                         parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
+async def bouquet_writeoff_start(message: Message, state: FSMContext):
+    if not await require_access(message): return
+    await state.clear()
+    rows = [x for x in bouquet_rows() if x["stock"] > 0]
+    if not rows:
+        await message.answer("Готовых букетов для списания нет.")
+        return
+    await state.set_state(Form.bouquet_writeoff)
+    await message.answer("Какой букет списать? Введите название:\n" + "\n".join(f"• {esc(x['name'])} — {x['stock']} шт." for x in rows), parse_mode="HTML")
+
+async def bouquet_writeoff_name(message: Message, state: FSMContext):
+    b = bouquet_by_name(message.text)
+    if not b:
+        await message.answer("Букет не найден.")
+        return
+    await state.update_data(bouquet_id=b["id"], bouquet_name=b["name"], stock=b["stock"])
+    await state.set_state(Form.bouquet_writeoff_qty)
+    await message.answer(f"«{esc(b['name'])}» — {b['stock']} шт. Сколько списать?", parse_mode="HTML")
+
+async def bouquet_writeoff_quantity(message: Message, state: FSMContext):
+    try: qty = parse_positive_int(message.text)
+    except Exception:
+        await message.answer("Введите целое число больше нуля.")
+        return
+    d = await state.get_data()
+    if qty > d["stock"]:
+        await message.answer(f"На витрине только {d['stock']} шт.")
+        return
+    await state.update_data(quantity=qty)
+    await state.set_state(Form.bouquet_writeoff_reason)
+    await message.answer("Укажите причину списания (например: завял, потерял товарный вид).")
+
+async def bouquet_writeoff_reason(message: Message, state: FSMContext):
+    reason = message.text.strip()
+    if len(reason) < 2:
+        await message.answer("Укажите причину подробнее.")
+        return
+    d = await state.get_data()
+    with db() as c:
+        current = c.execute("SELECT stock_cost FROM bouquets WHERE id=?", (d["bouquet_id"],)).fetchone()
+        unit_cost = current["stock_cost"] if current else 0
+        cur = c.execute("UPDATE bouquets SET stock=stock-? WHERE id=? AND stock>=?", (d["quantity"],d["bouquet_id"],d["quantity"]))
+        if cur.rowcount != 1:
+            await message.answer("Остаток изменился, списание не проведено.")
+            await state.clear()
+            return
+        c.execute("INSERT INTO bouquet_writeoffs(bouquet_id,employee_id,quantity,unit_cost,total_cost,reason,created_at) VALUES(?,?,?,?,?,?,?)",
+                  (d["bouquet_id"],message.from_user.id,d["quantity"],unit_cost,unit_cost*d["quantity"],reason,now_local().isoformat(timespec="seconds")))
+    await state.clear()
+    await message.answer(f"🗑 Списание букета записано: {esc(d['bouquet_name'])} −{d['quantity']} шт.\nПричина: {esc(reason)}\nПотеря: {money(unit_cost*d['quantity'])} ₽",
+                         parse_mode="HTML", reply_markup=kb(message.from_user.id))
+
 async def daily_report(message: Message):
     if not await require_access(message): return
     day = now_local().date().isoformat()
@@ -383,6 +712,8 @@ async def daily_report(message: Message):
         s = c.execute("SELECT COALESCE(SUM(quantity),0) q, COALESCE(SUM(revenue),0) rev, COALESCE(SUM(cost),0) cost, COALESCE(SUM(profit),0) profit, COUNT(*) n FROM sales WHERE substr(created_at,1,10)=?", (day,)).fetchone()
         w = c.execute("SELECT COALESCE(SUM(quantity),0) q, COUNT(*) n FROM writeoffs WHERE substr(created_at,1,10)=?", (day,)).fetchone()
         moves = c.execute("SELECT COALESCE(SUM(quantity),0) q FROM stock_moves WHERE substr(created_at,1,10)=?", (day,)).fetchone()
+        bs = c.execute("SELECT COALESCE(SUM(quantity),0) q, COALESCE(SUM(revenue),0) rev, COALESCE(SUM(cost),0) cost, COALESCE(SUM(profit),0) profit, COUNT(*) n FROM bouquet_sales WHERE substr(created_at,1,10)=?", (day,)).fetchone()
+        bw = c.execute("SELECT COALESCE(SUM(quantity),0) q, COALESCE(SUM(total_cost),0) cost, COUNT(*) n FROM bouquet_writeoffs WHERE substr(created_at,1,10)=?", (day,)).fetchone()
     await message.answer(
         f"📊 <b>Отчёт за {day}</b>\n\n"
         f"Продаж: {s['n']} операций / {s['q']} шт.\n"
@@ -543,6 +874,13 @@ async def main():
     dp.message.register(employees_menu, F.text == "👥 Сотрудники")
     dp.message.register(history, F.text == "📚 История")
     dp.message.register(admin_panel, F.text == "⚙️ Админ-панель")
+    dp.message.register(bouquets_menu, F.text == "💐 Букеты")
+    dp.message.register(bouquet_create_start, F.text == "➕ Создать букет")
+    dp.message.register(bouquet_list_handler, F.text == "📋 Список букетов")
+    dp.message.register(bouquet_assembly_start, F.text == "🧺 Собрать букет")
+    dp.message.register(bouquet_sale_start, F.text == "💐 Продать букет")
+    dp.message.register(bouquet_writeoff_start, F.text == "🗑 Списать букет")
+    dp.message.register(main_menu, F.text == "⬅️ Главное меню")
 
     dp.message.register(add_product_name, Form.product_name)
     dp.message.register(add_product_stock, Form.product_stock)
@@ -558,6 +896,17 @@ async def main():
     dp.message.register(employee_id, Form.employee_id)
     dp.message.register(employee_name, Form.employee_name)
     dp.message.register(employee_rename_save, Form.employee_rename)
+    dp.message.register(bouquet_create_name, Form.bouquet_name)
+    dp.message.register(bouquet_create_price, Form.bouquet_price)
+    dp.message.register(bouquet_add_component, Form.bouquet_component)
+    dp.message.register(bouquet_assembly_name, Form.bouquet_assembly)
+    dp.message.register(bouquet_assembly_quantity, Form.bouquet_assembly_qty)
+    dp.message.register(bouquet_sale_name, Form.bouquet_sale)
+    dp.message.register(bouquet_sale_quantity, Form.bouquet_sale_qty)
+    dp.message.register(bouquet_writeoff_name, Form.bouquet_writeoff)
+    dp.message.register(bouquet_writeoff_quantity, Form.bouquet_writeoff_qty)
+    dp.message.register(bouquet_writeoff_reason, Form.bouquet_writeoff_reason)
+    dp.message.register(bouquet_create_done, Command("done"))
     dp.callback_query.register(employee_rename_callback, F.data.startswith("emp_rename:"))
     dp.callback_query.register(employee_delete_callback, F.data.startswith("emp_delete:"))
 
